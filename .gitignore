@@ -1,0 +1,36 @@
+# ── Data files (never commit real data) ──────────────────────────────────────
+data/*.xlsx
+data/*.xls
+data/*.csv
+data/*.parquet
+data/*.json
+data/*.db
+!data/.gitkeep
+
+# ── Quarto render output ──────────────────────────────────────────────────────
+*.html
+_freeze/
+.quarto/
+
+# ── Python ───────────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.pyo
+.env
+.venv/
+venv/
+env/
+
+# ── Jupyter ───────────────────────────────────────────────────────────────────
+.ipynb_checkpoints/
+*.ipynb
+
+# ── OS ────────────────────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ── IDE ───────────────────────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.code-workspace

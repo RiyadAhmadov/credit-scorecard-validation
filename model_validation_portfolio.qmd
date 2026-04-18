@@ -1,0 +1,1585 @@
+---
+title: "Credit Scorecard Model Validation"
+subtitle: "Risk Analytics · End-to-End Validation Framework"
+date: today
+format:
+  html:
+    toc: true
+    toc-location: left
+    toc-title: "Contents"
+    toc-depth: 3
+    toc-expand: true
+    theme: flatly
+    code-fold: false
+    embed-resources: true
+    page-layout: full
+    smooth-scroll: true
+include-in-header:
+  text: |
+    <style>
+      .custom-logo {
+        position: fixed;
+        top: 16px;
+        right: 24px;
+        width: 130px;
+        z-index: 9999;
+        pointer-events: none;
+      }
+      .callout-tip     { border-left: 4px solid #198754; }
+      .callout-note    { border-left: 4px solid #0d6efd; }
+      .callout-warning { border-left: 4px solid #ffc107; }
+
+      /* KPI cards */
+      .kpi-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+        gap: 16px;
+        margin: 1.2rem 0;
+      }
+      .kpi-card {
+        background: #f8f9fa;
+        border: 1px solid #dee2e6;
+        border-radius: 10px;
+        padding: 18px 20px;
+        text-align: center;
+        transition: box-shadow .15s;
+      }
+      .kpi-card:hover { box-shadow: 0 2px 12px rgba(0,0,0,.08); }
+      .kpi-label { font-size: 0.78rem; color: #6c757d; margin-bottom: 4px; text-transform: uppercase; letter-spacing: .04em; }
+      .kpi-value { font-size: 1.7rem; font-weight: 700; color: #212529; }
+      .kpi-sub   { font-size: 0.78rem; color: #6c757d; margin-top: 2px; }
+
+      /* section separator */
+      h2 { margin-top: 2.2rem; padding-top: 1rem; border-top: 2px solid #e9ecef; }
+      h2:first-of-type { border-top: none; }
+    </style>
+    <img src="" class="custom-logo" style="display:none">
+---
+
+```{python}
+#| label: libraries-import
+#| echo: false
+#| message: false
+#| warning: false
+
+import pandas as pd
+import numpy as np
+import plotly.graph_objects as go
+import plotly.express as px
+from plotly.subplots import make_subplots
+import warnings
+from sklearn.metrics import roc_auc_score, roc_curve
+from sklearn.calibration import calibration_curve
+from IPython.display import HTML
+import math
+
+warnings.filterwarnings("ignore")
+
+# ── Global Plotly theme ──────────────────────────────────────────────────────
+TEMPLATE   = "plotly_white"
+COLOR_MAIN = "#1f77b4"
+COLOR_BAD  = "#d62728"
+COLOR_GOOD = "#2ca02c"
+COLOR_WARN = "#ff7f0e"
+COLOR_RAND = "#aaaaaa"
+
+def base_layout(**kwargs):
+    defaults = dict(
+        template=TEMPLATE,
+        height=460,
+        margin=dict(l=60, r=40, t=60, b=60),
+        font=dict(family="Arial, sans-serif", size=13),
+        legend=dict(bgcolor="rgba(255,255,255,0.85)", bordercolor="#dee2e6", borderwidth=1),
+    )
+    defaults.update(kwargs)
+    return defaults
+```
+
+---
+
+::: {.callout-note}
+**Portfolio Note:** This report runs entirely on **synthetic data** generated in the first code chunk.  
+No real customer records are included. To adapt it to your own dataset, replace the data-generation block in Section 1 with your own `pd.read_excel()` / `pd.read_csv()` call and ensure your DataFrame contains these columns: `score_at_loan_time`, `loan_delay_hist`, `score_date`, `createtime`, `CustomerId`, `IdentityNumber`.
+:::
+
+## 1. Dataset Overview
+
+```{python}
+#| label: dataset-import
+#| echo: true
+#| message: false
+
+# ── Synthetic data generation (replace with your own data) ───────────────────
+# Column schema mirrors a typical credit scoring dataset:
+#   score_at_loan_time : model output probability of default (0–1)
+#   loan_delay_hist    : actual default label (1 = bad, 0 = good)
+#   score_date         : date the score was produced
+#   createtime         : loan origination date
+#   CustomerId         : unique customer identifier
+
+np.random.seed(42)
+N = 15_000
+
+# Simulate 24 months of data
+date_range = pd.date_range("2022-01-01", periods=24, freq="MS")
+score_dates  = np.random.choice(date_range, size=N)
+create_dates = score_dates - pd.to_timedelta(np.random.randint(0, 90, N), unit='D')
+
+# Scores: beta-distributed to mimic real PD scores (skewed toward low risk)
+raw_scores = np.random.beta(a=2, b=6, size=N)
+
+# Labels: correlated with score (higher score → higher default probability)
+default_prob = raw_scores * 0.6 + 0.02
+labels = np.random.binomial(1, default_prob)
+
+check_info = pd.DataFrame({
+    'CustomerId'        : np.arange(1, N + 1),
+    'IdentityNumber'    : [f"ID{i:06d}" for i in range(1, N + 1)],
+    'score_at_loan_time': raw_scores,
+    'loan_delay_hist'   : labels,
+    'score_date'        : score_dates,
+    'createtime'        : create_dates,
+})
+
+# ── To use your own data, replace the block above with: ──────────────────────
+# check_info = pd.read_excel("data/your_data.xlsx")
+# ─────────────────────────────────────────────────────────────────────────────
+
+df = check_info.copy()
+
+# parse dates once
+df['score_date']   = pd.to_datetime(df['score_date'])
+df['createtime']   = pd.to_datetime(df['createtime'])
+df['month']        = df['score_date'].dt.to_period('M').astype(str)
+df['quarter']      = df['score_date'].dt.to_period('Q').astype(str)
+df['vintage']      = df['createtime'].dt.to_period('M').astype(str)
+df['target']       = df['loan_delay_hist']
+df['year_month']   = df['score_date'].dt.to_period('M')
+df['year_quarter'] = df['score_date'].dt.to_period('Q')
+```
+
+```{python}
+#| label: dataset-preview
+#| echo: true
+
+df.head(5).style \
+    .set_table_attributes('class="dataframe table table-sm table-hover"') \
+    .set_properties(**{'text-align': 'left'}) \
+    .format(precision=4)
+```
+
+### 1.1 KPI Summary
+
+```{python}
+#| label: kpi-summary
+#| echo: false
+
+total_rows   = len(df)
+bad_rate     = df['target'].mean()
+unique_sc    = df['score_at_loan_time'].nunique()
+score_min    = df['score_at_loan_time'].min()
+score_max    = df['score_at_loan_time'].max()
+overall_auc  = roc_auc_score(df['loan_delay_hist'], df['score_at_loan_time'])
+overall_gini = 2 * overall_auc - 1
+
+HTML(f"""
+<div class="kpi-grid">
+  <div class="kpi-card">
+    <div class="kpi-label">Total Records</div>
+    <div class="kpi-value">{total_rows:,}</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-label">Bad Rate</div>
+    <div class="kpi-value">{bad_rate:.2%}</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-label">Overall AUC</div>
+    <div class="kpi-value">{overall_auc:.4f}</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-label">Gini</div>
+    <div class="kpi-value">{overall_gini:.4f}</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-label">Score Range</div>
+    <div class="kpi-value">{score_min:.3f}–{score_max:.3f}</div>
+    <div class="kpi-sub">{unique_sc} unique values</div>
+  </div>
+</div>
+""")
+```
+
+### 1.2 Score Distribution
+
+```{python}
+#| label: score-distribution
+#| echo: false
+
+data = df.dropna(subset=['score_at_loan_time']) \
+      .drop_duplicates(subset='IdentityNumber')['score_at_loan_time']
+bins = np.histogram_bin_edges(data, bins='fd')
+
+fig = go.Figure(go.Histogram(
+    x=data,
+    xbins=dict(start=bins[0], end=bins[-1], size=bins[1] - bins[0]),
+    opacity=0.85,
+    marker_color=COLOR_MAIN,
+    name="Score"
+))
+fig.update_layout(
+    **base_layout(title="Score at Loan Time — Distribution"),
+    xaxis_title="Score at Loan Time",
+    yaxis_title="Count",
+    bargap=0.05
+)
+fig.show()
+```
+
+---
+
+## 2. ROC AUC
+
+### 2.1 Overall ROC Curve
+
+```{python}
+#| label: roc-overall
+#| echo: false
+
+y_true  = df["loan_delay_hist"]
+y_score = df["score_at_loan_time"]
+
+fpr, tpr, _ = roc_curve(y_true, y_score)
+auc          = roc_auc_score(y_true, y_score)
+
+fig = go.Figure()
+fig.add_trace(go.Scatter(
+    x=fpr, y=tpr, mode='lines',
+    name=f"Model (AUC = {auc:.4f})",
+    line=dict(color=COLOR_MAIN, width=2.5),
+    fill='tozeroy', fillcolor='rgba(31,119,180,0.08)'
+))
+fig.add_trace(go.Scatter(
+    x=[0, 1], y=[0, 1], mode='lines',
+    name='Random', line=dict(dash='dash', color=COLOR_RAND)
+))
+fig.update_layout(
+    **base_layout(title="ROC Curve — Overall"),
+    xaxis=dict(title="False Positive Rate (FPR)", range=[0, 1]),
+    yaxis=dict(title="True Positive Rate (TPR)", range=[0, 1]),
+)
+fig.show()
+```
+
+### 2.2 Time-Based AUC
+
+#### Monthly
+
+```{python}
+#| label: auc-monthly-table
+#| echo: false
+
+auc_by_month = (
+    df.groupby('year_month')
+    .apply(lambda x: roc_auc_score(x['loan_delay_hist'], x['score_at_loan_time']))
+    .reset_index(name='auc')
+)
+auc_by_month['month_str'] = auc_by_month['year_month'].astype(str)
+
+auc_by_month[['month_str', 'auc']] \
+    .rename(columns={'month_str': 'Month', 'auc': 'AUC'}) \
+    .style.format({'AUC': '{:.4f}'}) \
+    .bar(subset=['AUC'], color='#90c8f5', vmin=0, vmax=1) \
+    .set_table_attributes('class="dataframe table table-sm"')
+```
+
+```{python}
+#| label: auc-monthly-plot
+#| echo: false
+
+fig = go.Figure(go.Scatter(
+    x=auc_by_month['month_str'],
+    y=auc_by_month['auc'],
+    mode='lines+markers',
+    marker=dict(size=7, color=COLOR_MAIN),
+    line=dict(color=COLOR_MAIN, width=2),
+    name='Monthly AUC'
+))
+fig.add_hline(y=0.5, line_dash="dot", line_color=COLOR_RAND,
+              annotation_text="Random (0.5)")
+fig.update_layout(
+    **base_layout(title="AUC ROC over Time — Monthly"),
+    xaxis=dict(title="Month", tickangle=45),
+    yaxis=dict(title="AUC", range=[0.4, 1.0])
+)
+fig.show()
+```
+
+#### Quarterly
+
+```{python}
+#| label: auc-quarterly-table
+#| echo: false
+
+auc_by_quarter = (
+    df.groupby('year_quarter')
+    .apply(lambda x: roc_auc_score(x['loan_delay_hist'], x['score_at_loan_time']))
+    .reset_index(name='auc')
+)
+auc_by_quarter['quarter_str'] = auc_by_quarter['year_quarter'].astype(str)
+
+auc_by_quarter[['quarter_str', 'auc']] \
+    .rename(columns={'quarter_str': 'Quarter', 'auc': 'AUC'}) \
+    .style.format({'AUC': '{:.4f}'}) \
+    .bar(subset=['AUC'], color='#f5b690', vmin=0, vmax=1) \
+    .set_table_attributes('class="dataframe table table-sm"')
+```
+
+```{python}
+#| label: auc-quarterly-plot
+#| echo: false
+
+fig = go.Figure(go.Scatter(
+    x=auc_by_quarter['quarter_str'],
+    y=auc_by_quarter['auc'],
+    mode='lines+markers',
+    marker=dict(size=9, color=COLOR_WARN),
+    line=dict(color=COLOR_WARN, width=2.5),
+    name='Quarterly AUC'
+))
+fig.add_hline(y=0.5, line_dash="dot", line_color=COLOR_RAND,
+              annotation_text="Random (0.5)")
+fig.update_layout(
+    **base_layout(title="AUC ROC over Time — Quarterly"),
+    xaxis=dict(title="Quarter", tickangle=45),
+    yaxis=dict(title="AUC", range=[0.4, 1.0])
+)
+fig.show()
+```
+
+### 2.3 Model Stability — Monthly ROC Overlay
+
+```{python}
+#| label: roc-monthly-overlay
+#| echo: false
+
+months = sorted(df['month'].dropna().unique())
+n = len(months)
+
+cols = 3
+rows = math.ceil(n / cols)
+
+fig = make_subplots(
+    rows=rows,
+    cols=cols,
+    subplot_titles=[str(m) for m in months],
+    shared_xaxes=True,
+    shared_yaxes=True,
+    horizontal_spacing=0.06,
+    vertical_spacing=0.10
+)
+
+for i, month in enumerate(months):
+    df_m = df[df['month'] == month]
+
+    if df_m['loan_delay_hist'].nunique() < 2:
+        continue
+
+    fpr_m, tpr_m, _ = roc_curve(df_m['loan_delay_hist'], df_m['score_at_loan_time'])
+    auc_val = roc_auc_score(df_m['loan_delay_hist'], df_m['score_at_loan_time'])
+
+    r = i // cols + 1
+    c = i % cols + 1
+
+    fig.add_trace(
+        go.Scatter(
+            x=fpr_m, y=tpr_m,
+            mode='lines',
+            line=dict(color=COLOR_MAIN, width=2),
+            name=f"AUC={auc_val:.3f}",
+            showlegend=False
+        ),
+        row=r, col=c
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=[0, 1], y=[0, 1],
+            mode='lines',
+            line=dict(dash='dash', color=COLOR_RAND, width=1),
+            showlegend=False
+        ),
+        row=r, col=c
+    )
+    # AUC annotation inside subplot
+    fig.add_annotation(
+        text=f"AUC={auc_val:.3f}",
+        x=0.95, y=0.05,
+        xref=f"x{i+1}", yref=f"y{i+1}",
+        xanchor="right", showarrow=False,
+        font=dict(size=11, color=COLOR_MAIN),
+        bgcolor="rgba(255,255,255,0.7)"
+    )
+
+fig.update_xaxes(range=[0, 1], showgrid=True, gridcolor="#eeeeee")
+fig.update_yaxes(range=[0, 1], showgrid=True, gridcolor="#eeeeee")
+
+fig.update_layout(
+    template=TEMPLATE,
+    height=300 * rows,
+    title=dict(text="Monthly ROC Curves — Faceted View", font=dict(size=15)),
+    margin=dict(t=120, l=60, r=40, b=60),
+    font=dict(family="Arial, sans-serif", size=12)
+)
+
+fig.show()
+```
+
+### 2.4 Threshold Analysis
+
+#### Current Threshold (0.172)
+
+```{python}
+#| label: roc-threshold-fixed
+#| echo: false
+
+fpr, tpr, thresholds = roc_curve(df['loan_delay_hist'], df['score_at_loan_time'])
+threshold_value = 0.172
+idx       = np.argmin(np.abs(thresholds - threshold_value))
+fpr_point = fpr[idx]
+tpr_point = tpr[idx]
+
+fig = go.Figure()
+fig.add_trace(go.Scatter(
+    x=fpr, y=tpr, mode='lines', name='ROC Curve',
+    line=dict(color=COLOR_MAIN, width=2.5),
+    fill='tozeroy', fillcolor='rgba(31,119,180,0.07)'
+))
+fig.add_trace(go.Scatter(
+    x=[0, 1], y=[0, 1], mode='lines', name='Random',
+    line=dict(dash='dash', color=COLOR_RAND)
+))
+fig.add_trace(go.Scatter(
+    x=[fpr_point], y=[tpr_point],
+    mode='markers+text',
+    name=f'Threshold = {threshold_value}',
+    marker=dict(size=14, color=COLOR_BAD),
+    text=[f"Thr={threshold_value}<br>FPR={fpr_point:.3f}<br>TPR={tpr_point:.3f}"],
+    textposition="top center"
+))
+fig.update_layout(
+    **base_layout(title=f"ROC Curve — Current Threshold ({threshold_value})"),
+    xaxis=dict(title="False Positive Rate", range=[0, 1]),
+    yaxis=dict(title="True Positive Rate", range=[0, 1]),
+)
+fig.show()
+```
+
+#### Interactive Threshold Slider
+
+```{python}
+#| label: roc-threshold-slider
+#| echo: false
+
+thresholds_sorted = np.sort(thresholds)
+points = [
+    (fpr[np.argmin(np.abs(thresholds - t))],
+     tpr[np.argmin(np.abs(thresholds - t))])
+    for t in thresholds_sorted
+]
+
+init_idx = np.argmin(np.abs(thresholds_sorted - 0.172))
+init_fpr, init_tpr = points[init_idx]
+
+fig = go.Figure()
+fig.add_trace(go.Scatter(x=fpr, y=tpr, mode='lines', name='ROC Curve',
+                         line=dict(color=COLOR_MAIN, width=2.5)))
+fig.add_trace(go.Scatter(x=[0, 1], y=[0, 1], mode='lines', name='Random',
+                         line=dict(dash='dash', color=COLOR_RAND)))
+fig.add_trace(go.Scatter(
+    x=[init_fpr], y=[init_tpr], mode='markers+text',
+    marker=dict(size=14, color=COLOR_BAD),
+    text=[f"Thr={thresholds_sorted[init_idx]:.3f}"],
+    textposition="top center", name="Threshold"
+))
+
+steps = [dict(
+    method="update",
+    args=[{"x": [fpr, [0, 1], [points[i][0]]],
+           "y": [tpr, [0, 1], [points[i][1]]],
+           "text": [None, None,
+                    [f"Thr={t:.3f}<br>FPR={points[i][0]:.3f}<br>TPR={points[i][1]:.3f}"]]}],
+    label=f"{t:.3f}"
+) for i, t in enumerate(thresholds_sorted)]
+
+fig.update_layout(
+    **base_layout(title="Interactive ROC Curve — Threshold Slider", height=600),
+    sliders=[dict(active=init_idx, currentvalue={"prefix": "Threshold: "}, steps=steps)],
+    xaxis=dict(title="False Positive Rate", range=[0, 1]),
+    yaxis=dict(title="True Positive Rate", range=[0, 1]),
+)
+fig.show()
+```
+
+---
+
+## 3. Gini Coefficient
+
+::: {.callout-tip}
+**Gini = 2 × AUC − 1.** Values above 0.30 are generally considered acceptable for credit scoring.
+:::
+
+### 3.1 Monthly Gini
+
+```{python}
+#| label: gini-monthly-table
+#| echo: false
+
+gini_month = (
+    df.groupby('year_month')
+    .apply(lambda x: 2 * roc_auc_score(x['loan_delay_hist'], x['score_at_loan_time']) - 1)
+    .reset_index(name='gini')
+)
+gini_month['month_str'] = gini_month['year_month'].astype(str)
+
+gini_month[['month_str', 'gini']] \
+    .rename(columns={'month_str': 'Month', 'gini': 'Gini'}) \
+    .style.format({'Gini': '{:.4f}'}) \
+    .bar(subset=['Gini'], color='#a8d8a8', vmin=0, vmax=1) \
+    .set_table_attributes('class="dataframe table table-sm"')
+```
+
+```{python}
+#| label: gini-monthly
+#| echo: false
+
+fig = go.Figure(go.Scatter(
+    x=gini_month['month_str'], y=gini_month['gini'],
+    mode='lines+markers',
+    marker=dict(size=7, color=COLOR_GOOD),
+    line=dict(color=COLOR_GOOD, width=2),
+    name='Monthly Gini'
+))
+fig.add_hline(y=0.3, line_dash="dot", line_color=COLOR_WARN,
+              annotation_text="Acceptable threshold (0.3)")
+fig.update_layout(
+    **base_layout(title="Gini over Time — Monthly"),
+    xaxis=dict(title="Month", tickangle=45),
+    yaxis=dict(title="Gini", range=[0, 1])
+)
+fig.show()
+```
+
+```{python}
+#| label: gini-quarterly-table
+#| echo: false
+
+gini_q = (
+    df.groupby('year_quarter')
+    .apply(lambda x: 2 * roc_auc_score(x['loan_delay_hist'], x['score_at_loan_time']) - 1)
+    .reset_index(name='gini')
+)
+gini_q['quarter_str'] = gini_q['year_quarter'].astype(str)
+
+gini_q[['quarter_str', 'gini']] \
+    .rename(columns={'quarter_str': 'Quarter', 'gini': 'Gini'}) \
+    .style.format({'Gini': '{:.4f}'}) \
+    .bar(subset=['Gini'], color='#f5d08c', vmin=0, vmax=1) \
+    .set_table_attributes('class="dataframe table table-sm"')
+```
+
+### 3.2 Quarterly Gini
+
+```{python}
+#| label: gini-quarterly
+#| echo: false
+
+fig = go.Figure(go.Scatter(
+    x=gini_q['quarter_str'], y=gini_q['gini'],
+    mode='lines+markers',
+    marker=dict(size=9, color=COLOR_WARN),
+    line=dict(color=COLOR_WARN, width=2.5),
+    name='Quarterly Gini'
+))
+fig.add_hline(y=0.3, line_dash="dot", line_color=COLOR_WARN,
+              annotation_text="Acceptable threshold (0.3)")
+fig.update_layout(
+    **base_layout(title="Gini over Time — Quarterly"),
+    xaxis=dict(title="Quarter", tickangle=45),
+    yaxis=dict(title="Gini", range=[0, 1])
+)
+fig.show()
+```
+
+---
+
+## 4. KS Statistic
+
+```{python}
+#| label: ks-function
+#| echo: false
+
+def calculate_ks(data, score_col, target_col):
+    d = data.copy().sort_values(score_col, ascending=False)
+    total_bad  = d[target_col].sum()
+    total_good = len(d) - total_bad
+    if total_bad == 0 or total_good == 0:
+        return np.nan, d
+    d['cum_bad']  = d[target_col].cumsum() / total_bad
+    d['cum_good'] = (1 - d[target_col]).cumsum() / total_good
+    d['ks']       = np.abs(d['cum_bad'] - d['cum_good'])
+    return d['ks'].max(), d
+```
+
+### 4.1 Overall KS Curve
+
+```{python}
+#| label: ks-overall-kpi
+#| echo: false
+
+ks_value, ks_df = calculate_ks(df, 'score_at_loan_time', 'loan_delay_hist')
+
+ks_status = ("🟢 Strong" if ks_value > 0.4
+             else ("🟡 Acceptable" if ks_value > 0.2 else "🔴 Weak"))
+
+HTML(f"""
+<div class="kpi-grid">
+  <div class="kpi-card">
+    <div class="kpi-label">Overall KS</div>
+    <div class="kpi-value">{ks_value:.4f}</div>
+    <div class="kpi-sub">{ks_status}</div>
+  </div>
+</div>
+""")
+```
+
+```{python}
+#| label: ks-overall
+#| echo: false
+
+ks_df      = ks_df.reset_index(drop=True)
+ks_max_idx = ks_df['ks'].idxmax()
+
+fig = go.Figure()
+fig.add_trace(go.Scatter(
+    x=ks_df.index, y=ks_df['cum_bad'],
+    mode='lines', name='Cumulative BAD',
+    line=dict(color=COLOR_BAD, width=2)
+))
+fig.add_trace(go.Scatter(
+    x=ks_df.index, y=ks_df['cum_good'],
+    mode='lines', name='Cumulative GOOD',
+    line=dict(color=COLOR_GOOD, width=2)
+))
+fig.add_vline(
+    x=int(ks_max_idx), line_dash="dash", line_color=COLOR_WARN,
+    annotation_text=f"KS = {ks_value:.3f}", annotation_position="top right"
+)
+fig.update_layout(
+    **base_layout(title=f"KS Curve — Overall (KS = {ks_value:.3f})"),
+    xaxis_title="Population (sorted by score descending)",
+    yaxis_title="Cumulative Distribution"
+)
+fig.show()
+```
+
+```{python}
+#| label: ks-overall-monthly
+#| echo: false
+
+months = sorted(df['month'].dropna().unique())
+n      = len(months)
+cols   = 3
+rows   = math.ceil(n / cols)
+
+fig = make_subplots(
+    rows=rows, cols=cols,
+    subplot_titles=[str(m) for m in months],
+    shared_xaxes=True, shared_yaxes=True,
+    horizontal_spacing=0.06,
+    vertical_spacing=0.10
+)
+
+for i, month in enumerate(months):
+    df_m = df[df['month'] == month]
+    ks_val, ks_df_m = calculate_ks(df_m, 'score_at_loan_time', 'loan_delay_hist')
+    ks_df_m = ks_df_m.reset_index(drop=True)
+
+    if ks_df_m.empty or np.isnan(ks_val):
+        continue
+
+    ks_max_idx_m = int(ks_df_m['ks'].idxmax())
+    r = i // cols + 1
+    c = i % cols + 1
+
+    fig.add_trace(go.Scatter(
+        x=ks_df_m.index, y=ks_df_m['cum_bad'],
+        mode='lines', line=dict(color=COLOR_BAD, width=2),
+        name='BAD', showlegend=(i == 0)
+    ), row=r, col=c)
+
+    fig.add_trace(go.Scatter(
+        x=ks_df_m.index, y=ks_df_m['cum_good'],
+        mode='lines', line=dict(color=COLOR_GOOD, width=2),
+        name='GOOD', showlegend=(i == 0)
+    ), row=r, col=c)
+
+    fig.add_vline(
+        x=ks_max_idx_m, line_dash="dash", line_color=COLOR_WARN,
+        row=r, col=c
+    )
+
+    # Safe annotation using paper-based positioning per subplot
+    ax_idx = "" if (i == 0) else str(i + 1)
+    fig.add_annotation(
+        text=f"KS={ks_val:.3f}",
+        x=ks_max_idx_m, y=0.95,
+        xref=f"x{ax_idx}", yref=f"y{ax_idx}",
+        showarrow=True, arrowhead=2,
+        font=dict(size=10, color=COLOR_WARN),
+        bgcolor="rgba(255,255,255,0.75)"
+    )
+
+fig.update_xaxes(showgrid=True, gridcolor="#eeeeee")
+fig.update_yaxes(range=[0, 1.05], showgrid=True, gridcolor="#eeeeee")
+
+fig.update_layout(
+    template=TEMPLATE,
+    height=300 * rows,
+    title=dict(text="Monthly KS Curves — Stability Check", font=dict(size=15)),
+    margin=dict(t=120, l=60, r=40, b=60),
+    font=dict(family="Arial, sans-serif", size=12),
+    legend=dict(
+        orientation="h", yanchor="bottom", y=1.04,
+        xanchor="right", x=1,
+        bgcolor="rgba(255,255,255,0.85)", bordercolor="#dee2e6", borderwidth=1
+    )
+)
+
+fig.show()
+```
+
+
+
+### 4.2 Monthly KS Trend
+
+```{python}
+#| label: ks-monthly
+#| echo: false
+
+ks_monthly = pd.DataFrame([
+    {'month': str(m),
+     'ks': calculate_ks(g, 'score_at_loan_time', 'loan_delay_hist')[0]}
+    for m, g in df.groupby('year_month')
+])
+
+fig = go.Figure(go.Scatter(
+    x=ks_monthly['month'], y=ks_monthly['ks'],
+    mode='lines+markers',
+    marker=dict(size=7, color=COLOR_BAD),
+    line=dict(color=COLOR_BAD, width=2),
+    name='Monthly KS'
+))
+fig.add_hline(y=0.2, line_dash="dot", line_color=COLOR_WARN,
+              annotation_text="Min acceptable (0.2)")
+fig.update_layout(
+    **base_layout(title="KS over Time — Monthly"),
+    xaxis=dict(title="Month", tickangle=45),
+    yaxis_title="KS"
+)
+fig.show()
+```
+
+### 4.3 Quarterly KS Trend
+
+```{python}
+#| label: ks-quarterly
+#| echo: false
+
+ks_quarter = pd.DataFrame([
+    {'quarter': str(q),
+     'ks': calculate_ks(g, 'score_at_loan_time', 'loan_delay_hist')[0]}
+    for q, g in df.groupby('year_quarter')
+])
+
+fig = go.Figure(go.Scatter(
+    x=ks_quarter['quarter'], y=ks_quarter['ks'],
+    mode='lines+markers',
+    marker=dict(size=9, color=COLOR_BAD),
+    line=dict(color=COLOR_BAD, width=2.5),
+    name='Quarterly KS'
+))
+fig.add_hline(y=0.2, line_dash="dot", line_color=COLOR_WARN,
+              annotation_text="Min acceptable (0.2)")
+fig.update_layout(
+    **base_layout(title="KS over Time — Quarterly"),
+    xaxis=dict(title="Quarter", tickangle=45),
+    yaxis_title="KS"
+)
+fig.show()
+```
+
+---
+
+## 5. Decile Analysis
+
+```{python}
+#| label: decile-setup
+#| echo: false
+
+def get_decile_table(data):
+    d = data.sort_values('score_at_loan_time', ascending=False).copy()
+    d['decile'] = pd.qcut(d['score_at_loan_time'], 10,
+                          labels=False, duplicates='drop') + 1
+    out = d.groupby('decile').agg(
+        total=('loan_delay_hist', 'count'),
+        bads=('loan_delay_hist', 'sum')
+    ).reset_index()
+    out['bad_rate'] = out['bads'] / out['total']
+    return out
+
+df_d = df.copy()
+df_d['decile'] = pd.qcut(df_d['score_at_loan_time'], 10,
+                          labels=False, duplicates='drop') + 1
+```
+
+### 5.1 Overall Decile Table
+
+```{python}
+#| label: decile-table
+#| echo: false
+
+decile_table = (
+    df_d.groupby('decile')
+    .agg(total=('loan_delay_hist', 'count'), bads=('loan_delay_hist', 'sum'))
+    .assign(bad_rate=lambda x: x['bads'] / x['total'])
+    .reset_index()
+    .sort_values('decile')
+)
+
+decile_table.style \
+    .format({'bad_rate': '{:.2%}'}) \
+    .bar(subset=['bad_rate'], color='#f5a0a0') \
+    .set_table_attributes('class="dataframe table table-sm"')
+```
+
+```{python}
+#| label: decile-plot
+#| echo: false
+
+fig = go.Figure(go.Bar(
+    x=decile_table['decile'].astype(str),
+    y=decile_table['bad_rate'],
+    marker_color=[f"rgba(31,119,180,{0.3 + 0.07*i})"
+                  for i in range(len(decile_table))],
+    name='Bad Rate',
+    text=[f"{v:.1%}" for v in decile_table['bad_rate']],
+    textposition='outside'
+))
+fig.update_layout(
+    **base_layout(title="Decile Analysis — Bad Rate by Score Groups"),
+    xaxis_title="Decile (1 = highest score / lowest risk)",
+    yaxis=dict(title="Bad Rate", tickformat='.1%')
+)
+fig.show()
+```
+
+### 5.2 Monthly Decile Stability Heatmap
+
+```{python}
+#| label: decile-heatmap
+#| echo: false
+
+monthly_tables = {m: get_decile_table(g) for m, g in df.groupby('month')}
+
+pivot_df = pd.concat([t.assign(month=m) for m, t in monthly_tables.items()])
+heatmap_data = pivot_df.pivot(index='month', columns='decile', values='bad_rate')
+
+fig = go.Figure(go.Heatmap(
+    z=heatmap_data.values,
+    x=[f"D{c}" for c in heatmap_data.columns],
+    y=heatmap_data.index.tolist(),
+    colorscale='Reds',
+    colorbar=dict(title="Bad Rate", tickformat='.1%'),
+    hovertemplate="Month: %{y}<br>Decile: %{x}<br>Bad Rate: %{z:.2%}<extra></extra>"
+))
+fig.update_layout(
+    **base_layout(title="Monthly Decile Stability Heatmap", height=520),
+    xaxis_title="Decile",
+    yaxis_title="Month"
+)
+fig.show()
+```
+
+### 5.3 Last 6 Months — Decile Bad Rate
+
+```{python}
+#| label: decile-last6
+#| echo: false
+
+last6   = sorted(monthly_tables.keys())[-6:]
+fig     = make_subplots(rows=2, cols=3, subplot_titles=last6, shared_yaxes=True)
+
+for i, m in enumerate(last6):
+    row, col = divmod(i, 3)
+    t = monthly_tables[m]
+    fig.add_trace(
+        go.Scatter(x=t['decile'].astype(str), y=t['bad_rate'],
+                   mode='lines+markers',
+                   marker=dict(size=6, color=COLOR_MAIN),
+                   line=dict(color=COLOR_MAIN),
+                   showlegend=False),
+        row=row + 1, col=col + 1
+    )
+
+fig.update_layout(**base_layout(title="Monthly Decile Bad Rate — Last 6 Months", height=500))
+fig.update_yaxes(tickformat='.1%')
+fig.show()
+```
+
+---
+
+## 6. Calibration Analysis
+
+```{python}
+#| label: calibration-function
+#| echo: false
+
+def get_calibration_curve(data, n_bins=10):
+    y_t = data['loan_delay_hist']
+    y_p = data['score_at_loan_time']
+    prob_true, prob_pred = calibration_curve(
+        y_t, y_p, n_bins=n_bins, strategy='quantile'
+    )
+    return prob_pred, prob_true
+```
+
+### 6.1 Overall Calibration
+
+```{python}
+#| label: calibration-overall
+#| echo: false
+
+prob_pred_ov, prob_true_ov = get_calibration_curve(df)
+
+fig = go.Figure()
+fig.add_trace(go.Scatter(
+    x=prob_pred_ov, y=prob_true_ov,
+    mode='lines+markers',
+    marker=dict(size=9, color=COLOR_MAIN),
+    line=dict(color=COLOR_MAIN, width=2.5),
+    name='Model calibration'
+))
+fig.add_trace(go.Scatter(
+    x=[0, 1], y=[0, 1], mode='lines',
+    name='Perfect calibration',
+    line=dict(dash='dash', color=COLOR_RAND)
+))
+fig.update_layout(
+    **base_layout(title="Calibration Curve — Overall"),
+    xaxis=dict(title="Predicted Probability", range=[0, 1]),
+    yaxis=dict(title="Actual Probability",    range=[0, 1]),
+)
+fig.show()
+```
+
+### 6.2 Monthly Calibration — Last 6 Months
+
+```{python}
+#| label: calibration-monthly
+#| echo: false
+
+months_cal = sorted(df['month'].unique())[-6:]
+fig = make_subplots(rows=2, cols=3, subplot_titles=months_cal,
+                    shared_xaxes=True, shared_yaxes=True)
+
+for i, m in enumerate(months_cal):
+    g = df[df['month'] == m]
+    if len(g) < 50 or g['loan_delay_hist'].nunique() < 2:
+        continue
+    pp, pt = get_calibration_curve(g)
+    row, col = divmod(i, 3)
+    fig.add_trace(
+        go.Scatter(x=pp, y=pt, mode='lines+markers',
+                   marker=dict(size=6, color=COLOR_MAIN),
+                   line=dict(color=COLOR_MAIN), showlegend=False),
+        row=row + 1, col=col + 1
+    )
+    fig.add_trace(
+        go.Scatter(x=[0, 1], y=[0, 1], mode='lines',
+                   line=dict(dash='dash', color=COLOR_RAND, width=1),
+                   showlegend=False),
+        row=row + 1, col=col + 1
+    )
+
+fig.update_layout(**base_layout(title="Monthly Calibration — Last 6 Months", height=520))
+fig.show()
+```
+
+---
+
+## 7. PSI — Population Stability Index
+
+::: {.callout-warning}
+**PSI interpretation:** < 0.10 → stable &nbsp;·&nbsp; 0.10–0.25 → slight shift &nbsp;·&nbsp; > 0.25 → major shift
+:::
+
+```{python}
+#| label: psi-setup
+#| echo: true
+
+# ── Synthetic OOT (Out-of-Time) reference dataset ────────────────────────────
+# In production: replace with your actual OOT/development sample
+np.random.seed(0)
+N_oot = 8_000
+md = pd.DataFrame({
+    'model_score': np.random.beta(a=2.5, b=5, size=N_oot)   # slightly different dist
+})
+# ─────────────────────────────────────────────────────────────────────────────
+# md = pd.read_csv("data/oot_reference.csv")
+
+def calculate_psi(expected, actual, bins=10):
+    expected = np.array(expected, dtype=float)
+    actual   = np.array(actual,   dtype=float)
+    expected = expected[~np.isnan(expected)]
+    actual   = actual[~np.isnan(actual)]
+    breakpoints  = np.unique(np.percentile(expected, np.arange(0, 101, 100 / bins)))
+    exp_dist = pd.Series(pd.cut(expected, bins=breakpoints)).value_counts().sort_index()
+    act_dist = pd.Series(pd.cut(actual,   bins=breakpoints)).value_counts().sort_index()
+    exp_dist = exp_dist / exp_dist.sum()
+    act_dist = act_dist / act_dist.sum()
+    psi = np.sum((act_dist - exp_dist) * np.log((act_dist + 1e-6) / (exp_dist + 1e-6)))
+    return psi, exp_dist, act_dist
+
+psi_value, exp_dist, act_dist = calculate_psi(
+    expected=md['model_score'],
+    actual=df['score_at_loan_time']
+)
+
+status = ("🟢 Stable" if psi_value < 0.10
+          else ("🟡 Slight shift" if psi_value < 0.25 else "🔴 Major shift"))
+HTML(f"""
+<div class="kpi-grid">
+  <div class="kpi-card">
+    <div class="kpi-label">PSI Value</div>
+    <div class="kpi-value">{psi_value:.4f}</div>
+    <div class="kpi-sub">{status}</div>
+  </div>
+</div>
+""")
+```
+
+```{python}
+#| label: psi-plot
+#| echo: false
+
+psi_df = pd.DataFrame({'expected': exp_dist, 'actual': act_dist}).reset_index()
+psi_df.columns = ['bin', 'expected', 'actual']
+psi_df['bin_str'] = psi_df['bin'].astype(str)
+
+fig = go.Figure()
+fig.add_trace(go.Bar(
+    x=psi_df['bin_str'], y=psi_df['expected'],
+    name='Expected (OOT)', marker_color='rgba(31,119,180,0.75)'
+))
+fig.add_trace(go.Bar(
+    x=psi_df['bin_str'], y=psi_df['actual'],
+    name='Actual (Current)', marker_color='rgba(214,39,40,0.75)'
+))
+fig.update_layout(
+    **base_layout(title=f"PSI Bin Distribution — OOT vs Current  (PSI = {psi_value:.4f})"),
+    barmode='group',
+    xaxis=dict(title="Score Bin", tickangle=45),
+    yaxis_title="Proportion"
+)
+fig.show()
+```
+
+```{python}
+#| label: psi-monthly-plot
+#| echo: false
+
+months_psi = sorted(df['month'].dropna().unique())
+n_psi      = len(months_psi)
+cols_psi   = 3
+rows_psi   = math.ceil(n_psi / cols_psi)
+
+fig = make_subplots(
+    rows=rows_psi, cols=cols_psi,
+    subplot_titles=[str(m) for m in months_psi],
+    horizontal_spacing=0.08,
+    vertical_spacing=0.12
+)
+
+for i, month in enumerate(months_psi):
+    tmp = df[df['month'] == month]['score_at_loan_time'].dropna()
+
+    if len(tmp) < 10:
+        continue
+
+    try:
+        psi_m, exp_m, act_m = calculate_psi(
+            expected=md['model_score'],
+            actual=tmp
+        )
+    except Exception:
+        continue
+
+    psi_df_m = pd.DataFrame({'expected': exp_m, 'actual': act_m}).reset_index()
+    psi_df_m.columns = ['bin', 'expected', 'actual']
+    psi_df_m['bin_str'] = psi_df_m['bin'].astype(str)
+
+    r = i // cols_psi + 1
+    c = i % cols_psi + 1
+
+    fig.add_trace(go.Bar(
+        x=psi_df_m['bin_str'], y=psi_df_m['expected'],
+        name='Expected', marker_color='rgba(31,119,180,0.75)',
+        showlegend=(i == 0)
+    ), row=r, col=c)
+
+    fig.add_trace(go.Bar(
+        x=psi_df_m['bin_str'], y=psi_df_m['actual'],
+        name='Actual', marker_color='rgba(214,39,40,0.75)',
+        showlegend=(i == 0)
+    ), row=r, col=c)
+
+    fig.add_annotation(
+        text=f"PSI={psi_m:.3f}",
+        x=0.5, y=1.0,
+        xref="paper", yref="paper",
+        showarrow=False,
+        font=dict(size=10, color="#555"),
+        row=r, col=c
+    )
+
+fig.update_xaxes(tickangle=45, tickfont=dict(size=8))
+fig.update_layout(
+    template=TEMPLATE,
+    barmode='group',
+    height=300 * rows_psi,
+    title=dict(text="PSI Bin Distribution by Month — OOT vs Actual", font=dict(size=15)),
+    margin=dict(t=120, l=60, r=40, b=80),
+    font=dict(family="Arial, sans-serif", size=12),
+    legend=dict(
+        orientation="h", yanchor="bottom", y=1.04,
+        xanchor="right", x=1,
+        bgcolor="rgba(255,255,255,0.85)", bordercolor="#dee2e6", borderwidth=1
+    )
+)
+
+fig.show()
+```
+
+---
+
+## 8. Score Distribution by Band
+
+### 8.1 Overall
+
+```{python}
+#| label: score-band-overall
+#| echo: false
+
+df['score_band']     = pd.cut(df['score_at_loan_time'], bins=10)
+df['score_band_str'] = df['score_band'].astype(str)
+
+band_dist = df.groupby('score_band_str').size().reset_index(name='count')
+band_dist['percent'] = band_dist['count'] / band_dist['count'].sum()
+
+fig = go.Figure(go.Bar(
+    x=band_dist['score_band_str'],
+    y=band_dist['count'],
+    marker_color=COLOR_MAIN,
+    text=[f"{p:.1%}" for p in band_dist['percent']],
+    textposition='outside'
+))
+fig.update_layout(
+    **base_layout(title="Score Distribution by Band — Overall"),
+    xaxis=dict(title="Score Band", tickangle=45),
+    yaxis_title="Customer Count"
+)
+fig.show()
+```
+
+### 8.2 Monthly Score Band Distribution (Animated)
+
+```{python}
+#| label: score-band-monthly-animated
+#| echo: false
+
+monthly_dist = (
+    df.groupby(['month', 'score_band_str'])
+    .size().reset_index(name='count')
+)
+monthly_dist['percent'] = monthly_dist.groupby('month')['count'] \
+    .transform(lambda x: x / x.sum())
+
+fig = px.bar(
+    monthly_dist,
+    x='score_band_str', y='percent',
+    animation_frame='month',
+    labels={'score_band_str': 'Score Band', 'percent': 'Percentage', 'month': 'Month'},
+    color_discrete_sequence=[COLOR_MAIN]
+)
+fig.update_layout(**base_layout(title="Monthly Score Band Distribution — Animated"))
+fig.update_yaxes(tickformat='.1%')
+fig.update_xaxes(tickangle=45)
+fig.show()
+```
+
+---
+
+## 9. Vintage Analysis
+
+### 9.1 Bad Rate by Vintage
+
+```{python}
+#| label: vintage-bad-rate
+#| echo: false
+
+vintage_analysis = (
+    df.groupby('vintage')
+    .agg(total_loans=('CustomerId', 'count'),
+         bads=('target', 'sum'),
+         bad_rate=('target', 'mean'))
+    .reset_index()
+)
+
+fig = make_subplots(specs=[[{"secondary_y": True}]])
+fig.add_trace(go.Bar(
+    x=vintage_analysis['vintage'],
+    y=vintage_analysis['total_loans'],
+    name='Total Loans',
+    marker_color='rgba(31,119,180,0.3)'
+), secondary_y=True)
+fig.add_trace(go.Scatter(
+    x=vintage_analysis['vintage'],
+    y=vintage_analysis['bad_rate'],
+    mode='lines+markers', name='Bad Rate',
+    marker=dict(size=7, color=COLOR_BAD),
+    line=dict(color=COLOR_BAD, width=2)
+), secondary_y=False)
+
+layout = base_layout(title="Vintage Bad Rate (30+ DPD)")
+layout.pop("legend", None)
+
+fig.update_layout(
+    **layout,
+    xaxis=dict(title="Vintage (Origination Month)", tickangle=45),
+    legend=dict(orientation='h', yanchor='bottom', y=1.02, xanchor='right', x=1)
+)
+
+fig.update_yaxes(title_text="Bad Rate",    tickformat='.1%', secondary_y=False)
+fig.update_yaxes(title_text="Total Loans", secondary_y=True, showgrid=False)
+fig.show()
+```
+
+### 9.2 Score Band × Vintage Heatmap
+
+```{python}
+#| label: vintage-heatmap
+#| echo: false
+
+df['score_band_q'] = pd.qcut(
+    df['score_at_loan_time'], 5,
+    labels=['Q1 (low)', 'Q2', 'Q3', 'Q4', 'Q5 (high)'],
+    duplicates='drop'
+)
+
+vintage_score = (
+    df.groupby(['vintage', 'score_band_q'])
+    .agg(count=('CustomerId', 'count'), bad_rate=('target', 'mean'))
+    .reset_index()
+)
+
+heat_pivot = vintage_score.pivot(
+    index='vintage', columns='score_band_q', values='bad_rate'
+)
+
+fig = go.Figure(go.Heatmap(
+    z=heat_pivot.values,
+    x=heat_pivot.columns.astype(str).tolist(),
+    y=heat_pivot.index.tolist(),
+    colorscale='RdYlGn_r',
+    colorbar=dict(title="Bad Rate", tickformat='.1%'),
+    hovertemplate="Vintage: %{y}<br>Band: %{x}<br>Bad Rate: %{z:.2%}<extra></extra>"
+))
+fig.update_layout(
+    **base_layout(title="Vintage × Score Band — Bad Rate Heatmap", height=520),
+    xaxis_title="Score Quintile Band",
+    yaxis_title="Vintage (Origination Month)"
+)
+fig.show()
+```
+
+---
+
+## 10. Lift & Cumulative Gains
+
+```{python}
+#| label: gains-function
+#| echo: false
+
+def gains_lift(data, score_col='score_at_loan_time',
+               target_col='loan_delay_hist'):
+    d = data.copy().sort_values(score_col, ascending=False)
+    d['decile'] = pd.qcut(d[score_col], 10, labels=False, duplicates='drop') + 1
+    res = d.groupby('decile').agg(
+        total=(target_col, 'count'),
+        bads=(target_col, 'sum')
+    ).reset_index()
+    res['cum_bad']   = res['bads'].cumsum()
+    res['cum_total'] = res['total'].cumsum()
+    res['cum_gain']  = res['cum_bad']   / res['bads'].sum()
+    res['cum_pop']   = res['cum_total'] / res['total'].sum()
+    res['lift']      = res['cum_gain']  / res['cum_pop']
+    return res
+```
+
+### 10.1 Overall Gains & Lift
+
+```{python}
+#| label: gains-overall
+#| echo: false
+
+gains = gains_lift(df)
+
+fig = make_subplots(rows=1, cols=2,
+                    subplot_titles=["Cumulative Gains Chart", "Lift Chart by Decile"])
+
+fig.add_trace(go.Scatter(
+    x=gains['cum_pop'], y=gains['cum_gain'],
+    mode='lines+markers', name='Model',
+    line=dict(color=COLOR_MAIN, width=2.5), marker=dict(size=7)
+), row=1, col=1)
+fig.add_trace(go.Scatter(
+    x=[0, 1], y=[0, 1], mode='lines', name='Random',
+    line=dict(dash='dash', color=COLOR_RAND)
+), row=1, col=1)
+
+fig.add_trace(go.Scatter(
+    x=gains['decile'].astype(str), y=gains['lift'],
+    mode='lines+markers', name='Lift',
+    line=dict(color=COLOR_WARN, width=2.5), marker=dict(size=7, color=COLOR_WARN)
+), row=1, col=2)
+fig.add_hline(y=1.0, line_dash="dot", line_color=COLOR_RAND,
+              annotation_text="Baseline (1.0)", row=1, col=2)
+
+fig.update_layout(**base_layout(title="Cumulative Gains & Lift — Overall"))
+fig.update_xaxes(title_text="Population %",   row=1, col=1)
+fig.update_yaxes(title_text="Captured Bad %", row=1, col=1)
+fig.update_xaxes(title_text="Decile",         row=1, col=2)
+fig.update_yaxes(title_text="Lift",           row=1, col=2)
+fig.show()
+```
+
+### 10.2 Monthly Gains & Lift (Dropdown)
+
+```{python}
+#| label: gains-monthly-dropdown
+#| echo: false
+
+monthly_results = {str(m): gains_lift(g) for m, g in df.groupby('month')}
+months_list     = sorted(monthly_results.keys())
+
+fig = make_subplots(rows=1, cols=2,
+                    subplot_titles=["Cumulative Gains", "Lift"])
+
+for idx, m in enumerate(months_list):
+    res     = monthly_results[m]
+    visible = (idx == 0)
+    fig.add_trace(go.Scatter(
+        x=res['cum_pop'], y=res['cum_gain'],
+        mode='lines+markers', name=m,
+        visible=visible, showlegend=True,
+        line=dict(width=2), marker=dict(size=6)
+    ), row=1, col=1)
+    fig.add_trace(go.Scatter(
+        x=res['decile'].astype(str), y=res['lift'],
+        mode='lines+markers', name=m,
+        visible=visible, showlegend=False,
+        line=dict(width=2), marker=dict(size=6)
+    ), row=1, col=2)
+
+n = len(months_list)
+buttons = []
+for i, m in enumerate(months_list):
+    vis = [False] * (n * 2)
+    vis[i * 2] = vis[i * 2 + 1] = True
+    buttons.append(dict(label=m, method='update',
+                        args=[{'visible': vis}, {'title': f"Gains & Lift — {m}"}]))
+
+fig.update_layout(
+    **base_layout(title=f"Gains & Lift — {months_list[0]}", height=500),
+    updatemenus=[dict(buttons=buttons, direction='down', showactive=True,
+                      x=0.0, xanchor='left', y=1.18, yanchor='top')]
+)
+fig.update_xaxes(title_text="Population %",   row=1, col=1)
+fig.update_yaxes(title_text="Captured Bad %", row=1, col=1)
+fig.update_xaxes(title_text="Decile",         row=1, col=2)
+fig.update_yaxes(title_text="Lift",           row=1, col=2)
+fig.show()
+```
+
+### 10.3 Quarterly Gains & Lift (Dropdown)
+
+```{python}
+#| label: gains-quarterly-dropdown
+#| echo: false
+
+quarter_results = {str(q): gains_lift(g) for q, g in df.groupby('quarter')}
+quarters_list   = sorted(quarter_results.keys())
+
+fig = make_subplots(rows=1, cols=2,
+                    subplot_titles=["Cumulative Gains", "Lift"])
+
+for idx, q in enumerate(quarters_list):
+    res     = quarter_results[q]
+    visible = (idx == 0)
+    fig.add_trace(go.Scatter(
+        x=res['cum_pop'], y=res['cum_gain'],
+        mode='lines+markers', name=q,
+        visible=visible, showlegend=True,
+        line=dict(width=2), marker=dict(size=7)
+    ), row=1, col=1)
+    fig.add_trace(go.Scatter(
+        x=res['decile'].astype(str), y=res['lift'],
+        mode='lines+markers', name=q,
+        visible=visible, showlegend=False,
+        line=dict(width=2), marker=dict(size=7)
+    ), row=1, col=2)
+
+n = len(quarters_list)
+buttons = []
+for i, q in enumerate(quarters_list):
+    vis = [False] * (n * 2)
+    vis[i * 2] = vis[i * 2 + 1] = True
+    buttons.append(dict(label=q, method='update',
+                        args=[{'visible': vis}, {'title': f"Gains & Lift — {q}"}]))
+
+fig.update_layout(
+    **base_layout(title=f"Gains & Lift — {quarters_list[0]}", height=500),
+    updatemenus=[dict(buttons=buttons, direction='down', showactive=True,
+                      x=0.0, xanchor='left', y=1.18, yanchor='top')]
+)
+fig.update_xaxes(title_text="Population %",   row=1, col=1)
+fig.update_yaxes(title_text="Captured Bad %", row=1, col=1)
+fig.update_xaxes(title_text="Decile",         row=1, col=2)
+fig.update_yaxes(title_text="Lift",           row=1, col=2)
+fig.show()
+```
+
+---
+
+## 11. Scorecard Points
+
+```{python}
+#| label: scorecard-function
+#| echo: false
+
+def pd_to_score(p, A=600, B=50):
+    """Convert PD probability to scorecard points (log-odds scaling)."""
+    p = np.clip(p, 1e-6, 1 - 1e-6)
+    return A + B * np.log((1 - p) / p)
+
+df['score_manual'] = df['score_at_loan_time'].apply(pd_to_score)
+```
+
+### 11.1 Monthly Average Score Trend
+
+```{python}
+#| label: score-trend-monthly
+#| echo: false
+
+monthly_score = df.groupby('month')['score_manual'].mean().reset_index()
+
+fig = go.Figure(go.Scatter(
+    x=monthly_score['month'], y=monthly_score['score_manual'],
+    mode='lines+markers',
+    marker=dict(size=7, color=COLOR_MAIN),
+    line=dict(color=COLOR_MAIN, width=2),
+    name='Avg Score'
+))
+fig.update_layout(
+    **base_layout(title="Monthly Average Score Trend"),
+    xaxis=dict(title="Month", tickangle=45),
+    yaxis_title="Average Scorecard Points"
+)
+fig.show()
+```
+
+### 11.2 Score vs Bad Rate
+
+```{python}
+#| label: score-vs-badrate-monthly
+#| echo: false
+
+monthly_perf = df.groupby('month').agg(
+    avg_score=('score_manual', 'mean'),
+    bad_rate=('loan_delay_hist', 'mean')
+).reset_index()
+
+fig = make_subplots(specs=[[{"secondary_y": True}]])
+fig.add_trace(go.Scatter(
+    x=monthly_perf['month'], y=monthly_perf['avg_score'],
+    mode='lines+markers', name='Avg Score',
+    marker=dict(size=7, color=COLOR_MAIN),
+    line=dict(color=COLOR_MAIN, width=2)
+), secondary_y=False)
+fig.add_trace(go.Scatter(
+    x=monthly_perf['month'], y=monthly_perf['bad_rate'],
+    mode='lines+markers', name='Bad Rate',
+    marker=dict(size=7, color=COLOR_BAD),
+    line=dict(color=COLOR_BAD, width=2, dash='dot')
+), secondary_y=True)
+fig.update_layout(**base_layout(title="Score vs Bad Rate — Monthly"))
+fig.update_xaxes(title_text="Month", tickangle=45)
+fig.update_yaxes(title_text="Avg Score",         secondary_y=False)
+fig.update_yaxes(title_text="Bad Rate", tickformat='.1%', secondary_y=True)
+fig.show()
+```
+
+```{python}
+#| label: score-vs-badrate-quarterly
+#| echo: false
+
+quarterly_perf = df.groupby('quarter').agg(
+    avg_score=('score_manual', 'mean'),
+    bad_rate=('loan_delay_hist', 'mean')
+).reset_index()
+
+fig = make_subplots(specs=[[{"secondary_y": True}]])
+fig.add_trace(go.Scatter(
+    x=quarterly_perf['quarter'], y=quarterly_perf['avg_score'],
+    mode='lines+markers', name='Avg Score',
+    marker=dict(size=9, color=COLOR_MAIN),
+    line=dict(color=COLOR_MAIN, width=2.5)
+), secondary_y=False)
+fig.add_trace(go.Scatter(
+    x=quarterly_perf['quarter'], y=quarterly_perf['bad_rate'],
+    mode='lines+markers', name='Bad Rate',
+    marker=dict(size=9, color=COLOR_BAD),
+    line=dict(color=COLOR_BAD, width=2.5, dash='dot')
+), secondary_y=True)
+fig.update_layout(**base_layout(title="Score vs Bad Rate — Quarterly"))
+fig.update_xaxes(title_text="Quarter", tickangle=45)
+fig.update_yaxes(title_text="Avg Score",          secondary_y=False)
+fig.update_yaxes(title_text="Bad Rate", tickformat='.1%', secondary_y=True)
+fig.show()
+```
+
+### 11.3 Monthly Score Distribution (Animated)
+
+```{python}
+#| label: score-dist-animated
+#| echo: false
+
+fig = px.histogram(
+    df, x='score_manual',
+    animation_frame='month',
+    nbins=25,
+    labels={'score_manual': 'Scorecard Points', 'month': 'Month'},
+    color_discrete_sequence=[COLOR_MAIN]
+)
+fig.update_layout(**base_layout(title="Monthly Score Distribution — Animated"))
+fig.show()
+```
